@@ -1,4 +1,5 @@
 # VIctory VR Theater
+only has theater mode for now but i hope to impliment more vr features over time/
 
 A Windows OpenXR + Direct3D 11 companion that captures the visible **VIctory-NVIDIA** game window and displays it on a virtual screen inside a VR headset.
 
