@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <iostream>
 #include <cstring>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,6 +28,31 @@ static void check(XrResult r, const char* what) {
 }
 static void hrcheck(HRESULT hr, const char* what) {
     if (FAILED(hr)) { std::cerr << what << " failed: 0x" << std::hex << hr << "\n"; throw std::runtime_error(what); }
+}
+
+static float wrapRadians(float value) {
+    constexpr float pi = 3.14159265358979323846f;
+    while (value > pi) value -= 2.0f * pi;
+    while (value < -pi) value += 2.0f * pi;
+    return value;
+}
+static bool foregroundBelongsToGame(HWND gameWindow) {
+    if (!gameWindow || !IsWindow(gameWindow)) return false;
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) return false;
+    DWORD foregroundPid = 0, gamePid = 0;
+    GetWindowThreadProcessId(foreground, &foregroundPid);
+    GetWindowThreadProcessId(gameWindow, &gamePid);
+    return foregroundPid != 0 && foregroundPid == gamePid;
+}
+static bool sendRelativeMouse(HWND gameWindow, LONG dx, LONG dy) {
+    if ((dx == 0 && dy == 0) || !foregroundBelongsToGame(gameWindow)) return false;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = dx;
+    input.mi.dy = dy;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    return SendInput(1, &input, sizeof(input)) == 1;
 }
 struct EyeSwapchain {
     XrSwapchain handle{XR_NULL_HANDLE};
@@ -260,6 +286,13 @@ int main(int argc, char** argv) try {
     rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     rsci.poseInReferenceSpace.orientation.w = 1.0f;
     XrSpace space{XR_NULL_HANDLE}; check(xrCreateReferenceSpace(session, &rsci, &space), "create LOCAL tracking space");
+    // VIEW space makes the theater quad head-locked: it stays at the same
+    // position and orientation relative to the headset, including translation.
+    XrReferenceSpaceCreateInfo viewRsci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    viewRsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    viewRsci.poseInReferenceSpace.orientation.w = 1.0f;
+    XrSpace viewSpace{XR_NULL_HANDLE};
+    check(xrCreateReferenceSpace(session, &viewRsci, &viewSpace), "create VIEW theater space");
 
     uint32_t viewCount=0;
     check(xrEnumerateViewConfigurationViews(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &viewCount, nullptr), "count views");
@@ -430,7 +463,7 @@ float4 PSMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET 
     hrcheck(device->CreateRasterizerState(&rasterDesc, &theaterRaster), "create theater rasterizer");
 
     XrCompositionLayerQuad theaterLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    theaterLayer.space = space;
+    theaterLayer.space = viewSpace;
     theaterLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     theaterLayer.pose.orientation.w = 1.0f; // Replaced with the initial HMD pose below.
     theaterLayer.pose.position = {0.0f, 0.0f, 0.0f};
@@ -439,18 +472,38 @@ float4 PSMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET 
     float screenWidth = 2.4f;
     float screenHeight = screenWidth * 9.0f / 16.0f;
     theaterLayer.size = {screenWidth, screenHeight};
-    bool theaterPoseInitialized = false;
-    bool recenterRequested = false;
+    // The theater quad is head-locked in XR_REFERENCE_SPACE_TYPE_VIEW.
+    bool headMouseEnabled = false;
+    bool headMouseNeedsBaseline = true;
+    bool mouseInjectionWarningShown = false;
+    float previousHeadYaw = 0.0f, previousHeadPitch = 0.0f;
+    float mouseRemainderX = 0.0f, mouseRemainderY = 0.0f;
+    // Increased default sensitivity; override with VICTORY_VR_MOUSE_SCALE (50-2000).
+    float headMousePixelsPerRadian = 800.0f;
+    if (const char* scale = std::getenv("VICTORY_VR_MOUSE_SCALE")) {
+        try {
+            const float parsed = std::stof(scale);
+            if (std::isfinite(parsed) && parsed >= 50.0f && parsed <= 2000.0f) headMousePixelsPerRadian = parsed;
+        } catch (...) {}
+    }
+    bool invertHorizontalMouseLook = false;
+    if (const char* invert = std::getenv("VICTORY_VR_INVERT_X")) {
+        invertHorizontalMouseLook = (std::string(invert) != "0" && std::string(invert) != "false" && std::string(invert) != "off");
+    }
     theaterLayer.subImage.swapchain = theater.handle;
     theaterLayer.subImage.imageRect.offset = {0, 0};
     theaterLayer.subImage.imageRect.extent = {static_cast<int32_t>(theater.width), static_cast<int32_t>(theater.height)};
     theaterLayer.subImage.imageArrayIndex = 0;
     std::cout << "Theater screen ready: " << screenWidth << "m x " << screenHeight
               << ", " << screenDistance << "m ahead.\n"
-              << "Hotkeys (Ctrl+Alt): R recenter | arrows move screen | PgUp/PgDn resize screen.\n"
+              << "Hotkeys: F8 toggle headset mouse-look (while game is focused) | Ctrl+Alt+H recenter mouse-look.\n"
+              << "Theater controls (Ctrl+Alt): R recenter screen | arrows move screen | PgUp/PgDn resize.\n"
+              << "Mouse-look starts OFF. Enable VIctory F1 > MOUSE AND KEYBOARD and restart the game first.\n"
+              << "Mouse-look scale: " << headMousePixelsPerRadian << " pixels/radian (Ctrl+Alt+[ / ] adjust; VICTORY_VR_MOUSE_SCALE can tune it).\n"
+              << "Horizontal inversion: " << (invertHorizontalMouseLook ? "ON" : "OFF") << " (Ctrl+Alt+I toggles).\n"
               << "Audio: route Windows/game playback to the ALVR/SteamVR headset audio device.\n";
 
-    enum : int { HK_RECENTER=1, HK_UP=2, HK_DOWN=3, HK_LEFT=4, HK_RIGHT=5, HK_LARGER=6, HK_SMALLER=7 };
+    enum : int { HK_RECENTER=1, HK_UP=2, HK_DOWN=3, HK_LEFT=4, HK_RIGHT=5, HK_LARGER=6, HK_SMALLER=7, HK_HEAD_MOUSE_RECENTER=9, HK_MOUSE_SENS_DOWN=10, HK_MOUSE_SENS_UP=11, HK_INVERT_X=12 };
     const UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     auto addHotkey = [&](int id, UINT key, const char* label) {
         if (!RegisterHotKey(nullptr, id, mods, key))
@@ -463,24 +516,67 @@ float4 PSMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET 
     addHotkey(HK_RIGHT, VK_RIGHT, "Ctrl+Alt+Right");
     addHotkey(HK_LARGER, VK_PRIOR, "Ctrl+Alt+PageUp");
     addHotkey(HK_SMALLER, VK_NEXT, "Ctrl+Alt+PageDown");
+    addHotkey(HK_HEAD_MOUSE_RECENTER, 'H', "Ctrl+Alt+H");
+    addHotkey(HK_MOUSE_SENS_DOWN, VK_OEM_4, "Ctrl+Alt+[ (lower mouse sensitivity)");
+    addHotkey(HK_MOUSE_SENS_UP, VK_OEM_6, "Ctrl+Alt+] (raise mouse sensitivity)");
+    addHotkey(HK_INVERT_X, 'I', "Ctrl+Alt+I (toggle horizontal inversion)");
     XrSessionState state=XR_SESSION_STATE_UNKNOWN; bool running=true, sessionBegun=false; uint64_t frameNo=0;
+    bool f8WasDown = false;
     while(running){
+        // F8 toggles mouse-look only when the game window is focused.
+        const bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        const bool gameFocused = foregroundBelongsToGame(gameCapture.hwnd);
+        if (gameFocused && f8Down && !f8WasDown) {
+            headMouseEnabled = !headMouseEnabled;
+            headMouseNeedsBaseline = true;
+            mouseRemainderX = mouseRemainderY = 0.0f;
+            std::cout << "Headset mouse-look "
+                      << (headMouseEnabled ? "ENABLED" : "DISABLED")
+                      << " (F8).\n";
+        }
+        f8WasDown = f8Down;
+
         MSG hotkeyMessage{};
         while (PeekMessageW(&hotkeyMessage, nullptr, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {
             switch (hotkeyMessage.wParam) {
-                case HK_RECENTER: recenterRequested = true; break;
-                case HK_UP: screenHeightOffset += 0.10f; recenterRequested = true; break;
-                case HK_DOWN: screenHeightOffset -= 0.10f; recenterRequested = true; break;
-                case HK_LEFT: screenDistance = std::max(0.75f, screenDistance - 0.20f); recenterRequested = true; break;
-                case HK_RIGHT: screenDistance = std::min(8.0f, screenDistance + 0.20f); recenterRequested = true; break;
-                case HK_LARGER: screenWidth = std::min(5.0f, screenWidth + 0.20f); recenterRequested = true; break;
-                case HK_SMALLER: screenWidth = std::max(0.60f, screenWidth - 0.20f); recenterRequested = true; break;
+                case HK_RECENTER:
+                    screenDistance = 2.5f;
+                    screenHeightOffset = 0.0f;
+                    std::cout << "Head-locked theater position reset.\n";
+                    break;
+                case HK_UP: screenHeightOffset += 0.10f; break;
+                case HK_DOWN: screenHeightOffset -= 0.10f; break;
+                case HK_LEFT: screenDistance = std::max(0.75f, screenDistance - 0.20f); break;
+                case HK_RIGHT: screenDistance = std::min(8.0f, screenDistance + 0.20f); break;
+                case HK_LARGER: screenWidth = std::min(5.0f, screenWidth + 0.20f); break;
+                case HK_SMALLER: screenWidth = std::max(0.60f, screenWidth - 0.20f); break;
+                case HK_HEAD_MOUSE_RECENTER:
+                    headMouseNeedsBaseline = true;
+                    mouseRemainderX = mouseRemainderY = 0.0f;
+                    std::cout << "Headset mouse-look recentered. Hold your head facing the desired forward direction.\n";
+                    break;
+                case HK_MOUSE_SENS_DOWN:
+                    headMousePixelsPerRadian = std::max(50.0f, headMousePixelsPerRadian - 100.0f);
+                    std::cout << "Headset mouse sensitivity: " << headMousePixelsPerRadian << " px/rad\n";
+                    break;
+                case HK_MOUSE_SENS_UP:
+                    headMousePixelsPerRadian = std::min(2000.0f, headMousePixelsPerRadian + 100.0f);
+                    std::cout << "Headset mouse sensitivity: " << headMousePixelsPerRadian << " px/rad\n";
+                    break;
+                case HK_INVERT_X:
+                    invertHorizontalMouseLook = !invertHorizontalMouseLook;
+                    headMouseNeedsBaseline = true;
+                    mouseRemainderX = mouseRemainderY = 0.0f;
+                    std::cout << "Horizontal mouse-look inversion " << (invertHorizontalMouseLook ? "ON" : "OFF") << "\n";
+                    break;
             }
             screenHeight = screenWidth * 9.0f / 16.0f;
             theaterLayer.size = {screenWidth, screenHeight};
-            std::cout << "Theater: " << screenWidth << "m wide x " << screenHeight
-                      << "m high, distance " << screenDistance << "m, height offset "
-                      << screenHeightOffset << "m\n";
+            if (hotkeyMessage.wParam <= HK_SMALLER) {
+                std::cout << "Theater: " << screenWidth << "m wide x " << screenHeight
+                          << "m high, distance " << screenDistance << "m, height offset "
+                          << screenHeightOffset << "m\n";
+            }
         }
         XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
         while(xrPollEvent(instance,&ev)==XR_SUCCESS){
@@ -504,20 +600,52 @@ float4 PSMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET 
             const auto& a=views[0].pose; const auto& b=views[outCount-1].pose;
             XrVector3f p{(a.position.x+b.position.x)*0.5f,(a.position.y+b.position.y)*0.5f,(a.position.z+b.position.z)*0.5f};
             const auto q=a.orientation;
-            if (!theaterPoseInitialized || recenterRequested) {
-                // Re-anchor in LOCAL space using the current HMD pose. The screen
-                // remains world-locked until the next explicit recenter command.
+            if (headMouseEnabled) {
+                // Derive yaw/pitch from the headset forward vector, then send only the
+                // frame-to-frame angular delta as relative mouse movement. The game's
+                // existing MNK layer converts this cursor delta into its camera/right-stick input.
                 const float fx = -2.0f * (q.x*q.z + q.w*q.y);
                 const float fy = -2.0f * (q.y*q.z - q.w*q.x);
                 const float fz = -(1.0f - 2.0f * (q.x*q.x + q.y*q.y));
-                theaterLayer.pose.position = {p.x + fx*screenDistance,
-                    p.y + fy*screenDistance + screenHeightOffset, p.z + fz*screenDistance};
-                theaterLayer.pose.orientation = q;
-                theaterPoseInitialized = true;
-                if (recenterRequested) std::cout << "Theater screen recentered in front of headset.\n";
-                else std::cout << "Theater screen anchored in front of headset.\n";
-                recenterRequested = false;
+                const float yaw = std::atan2(-fx, -fz);
+                const float pitch = std::atan2(fy, std::sqrt(fx*fx + fz*fz));
+                if (!foregroundBelongsToGame(gameCapture.hwnd)) {
+                    headMouseNeedsBaseline = true;
+                    mouseRemainderX = mouseRemainderY = 0.0f;
+                } else if (headMouseNeedsBaseline) {
+                    previousHeadYaw = yaw;
+                    previousHeadPitch = pitch;
+                    mouseRemainderX = mouseRemainderY = 0.0f;
+                    headMouseNeedsBaseline = false;
+                } else {
+                    const float yawDelta = wrapRadians(yaw - previousHeadYaw);
+                    const float pitchDelta = pitch - previousHeadPitch;
+                    previousHeadYaw = yaw;
+                    previousHeadPitch = pitch;
+                    // Preserve fractional pixels so very slow, smooth head turns do not vanish.
+                    const float horizontalSign = invertHorizontalMouseLook ? 1.0f : -1.0f;
+                    const float requestedX = horizontalSign * yawDelta * headMousePixelsPerRadian + mouseRemainderX;
+                    const float requestedY = -pitchDelta * headMousePixelsPerRadian + mouseRemainderY;
+                    const LONG dx = static_cast<LONG>(std::clamp(std::lround(requestedX), -80L, 80L));
+                    const LONG dy = static_cast<LONG>(std::clamp(std::lround(requestedY), -80L, 80L));
+                    mouseRemainderX = requestedX - static_cast<float>(dx);
+                    mouseRemainderY = requestedY - static_cast<float>(dy);
+                    if ((dx != 0 || dy != 0) && !sendRelativeMouse(gameCapture.hwnd, dx, dy)) {
+                        headMouseNeedsBaseline = true;
+                        mouseRemainderX = mouseRemainderY = 0.0f;
+                        if (!mouseInjectionWarningShown) {
+                            std::cerr << "Headset mouse-look could not inject mouse movement (Windows error "
+                                      << GetLastError() << "). Check game/helper privilege levels and game focus.\n";
+                            mouseInjectionWarningShown = true;
+                        }
+                    }
+                }
             }
+            // VIEW-space quad follows headset yaw, pitch, roll and translation.
+            // Negative Z is forward in OpenXR view space; identity orientation
+            // keeps the screen squarely in front of the user's gaze.
+            theaterLayer.pose.position = {0.0f, screenHeightOffset, -screenDistance};
+            theaterLayer.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
             if (frameNo % 120 == 0)
                 std::cout<<"6DoF HMD-center approx m: ["<<p.x<<", "<<p.y<<", "<<p.z<<"] quat ["<<q.x<<", "<<q.y<<", "<<q.z<<", "<<q.w<<"]\n";
         }
@@ -587,9 +715,13 @@ float4 PSMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET 
     UnregisterHotKey(nullptr, HK_DOWN); UnregisterHotKey(nullptr, HK_LEFT);
     UnregisterHotKey(nullptr, HK_RIGHT); UnregisterHotKey(nullptr, HK_LARGER);
     UnregisterHotKey(nullptr, HK_SMALLER);
+    UnregisterHotKey(nullptr, HK_HEAD_MOUSE_RECENTER);
+    UnregisterHotKey(nullptr, HK_MOUSE_SENS_DOWN);
+    UnregisterHotKey(nullptr, HK_MOUSE_SENS_UP);
+    UnregisterHotKey(nullptr, HK_INVERT_X);
     if (gameCapture.duplication) gameCapture.duplication.Reset();
     if (theater.handle) xrDestroySwapchain(theater.handle);
     for(auto& e:eyes) if(e.handle) xrDestroySwapchain(e.handle);
-    if(space) xrDestroySpace(space); if(session) xrDestroySession(session); if(instance) xrDestroyInstance(instance);
+    if(viewSpace) xrDestroySpace(viewSpace); if(space) xrDestroySpace(space); if(session) xrDestroySession(session); if(instance) xrDestroyInstance(instance);
     std::cout<<"OpenXR session closed cleanly.\n"; return 0;
 } catch(const std::exception& e){std::cerr<<"VIctory VR headset startup failed: "<<e.what()<<"\n";MessageBoxA(nullptr,e.what(),"VIctory VR — OpenXR startup failed",MB_OK|MB_ICONERROR);return 1;}
