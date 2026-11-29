@@ -1,8 +1,8 @@
-VIctory VR Theater
+VI_VR
 
 An experimental OpenXR and Direct3D 11 VR theater for VIctory-NVIDIA.
 
-VIctory VR Theater captures the VIctory game window and displays it on a virtual screen inside a VR headset. It uses a single monoscopic image for both eyes while using the headset's 6DoF tracking to position and orient the virtual theater.
+VI_VR captures the VIctory game window and displays it on a virtual screen inside a VR headset. It uses a single monoscopic image for both eyes while using the headset's 6DoF tracking to position and orient the virtual theater.
 
 Project status: Experimental. The OpenXR headset bring-up, headset tracking, virtual screen, and actual VIctory window capture have been tested successfully. Stage 14 adds theater controls and capture optimizations, which still need additional build and headset testing.
 
@@ -77,3 +77,4 @@ Set SteamVR as the active OpenXR runtime.
 Confirm that SteamVR recognizes your headset.
 
 The headset must be connected to the runtime when launching the theater application.
+instructions
